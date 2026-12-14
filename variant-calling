@@ -1,0 +1,531 @@
+#!/usr/bin/env python
+
+# Get necessary packages
+import sys
+try:
+    import os
+    import pandas as pd
+    import pysam
+    import numpy as np
+    from Bio import SeqIO
+    from alive_progress import alive_bar
+    from Bio.SeqRecord import SeqRecord
+    from Bio.Data.CodonTable import CodonTable as CT
+    from Bio.Seq import Seq
+    import argparse
+    import matplotlib.pyplot as plt
+    from collections import defaultdict
+except ImportError as e:
+    print(e)
+    print(f'Script requires pysam, pandas, numpy, Biopython, matplotlib modules to be installed run\n'
+          f'pip3 install pysam --user\npip3 install BioPython --user\n'
+          f'pip3 install matplotlib --user\npip3 install pandas --user\n'
+          f'pip3 install alive_progress --user\n')
+    exit()
+
+# Amino acid list
+AA_list = ['A', 'R', 'N', 'D', 'C', 'Q', 'E', 'G', 'H', 'I', 'L', 'K', 'M', 'F', 'P', 'S', 'T', 'W', 'Y', 'V', 'X', 'Z', 'J', 'U', '*']
+
+# Create command-line interface
+parser = argparse.ArgumentParser(usage=f'Param order; sam_path, fasta_path, output_file_path, aa_start (in fasta), aa_end.\n'
+                                       f'Optional use --split_sam to split the sam file based on read conditions. 🐻',
+           description=f'Script requires BioPython module to be installed run\npip3 install BioPython --user')
+
+parser.add_argument('sam_file', help='path to sam file')
+parser.add_argument('fasta_file', help='path to the template fasta file that was used for read mapping')
+parser.add_argument('output', help='file name and path for output (will create output.xslx and if split sam enabled a sam folder for the output)')
+parser.add_argument('aa_start', help='AA ORF nucleotide starting position in fasta file (start counting at 1)', type=int)
+parser.add_argument('aa_end', help='AA ORF ending position in fasta file (this is the last nucleotide that is still part of the AA seq)', type=int)
+parser.add_argument('--split_sam', help='Split sam files, depending on read type, will be stored in an output sam folder', action='store_true')
+parser.add_argument('--mut_quality', help=f'Output mutation quality. Will be split on (expected) Alanine mutation or non-Alanine mutation'
+                                          f'Default calculation is minimum quality of the three nucleotides of the codon', action='store_true')
+parser.add_argument('--mut_quality_max', help=f'Set mut_quality to maximum of three codons', action='store_true')
+parser.add_argument('--mut_quality_avg', help=f'Set mut_quality to average of three codons', action='store_true')
+
+args = parser.parse_args()
+
+fasta_file = args.fasta_file
+sam_file = args.sam_file
+AA_start = args.aa_start - 1
+AA_end = args.aa_end - 1
+
+
+
+# Process the output path that was specified by the user
+output = os.path.abspath(args.output)
+
+if output.endswith('/'):
+    sam_output = output+'sam_files'
+    if not os.path.exists(output):
+        os.makedirs(output)
+    output = output+'output'
+else:
+    sam_output = "/".join(output.split('/')[:-1])+f"/sam_files_{output.split('/')[-1]}"
+
+
+
+# Calculate the length of the amino acid sequence of interest
+AA_length = int((AA_end+2 - AA_start) / 3)
+
+# Initialize dictionary to store the input template FASTA file
+fasta_dict = {}
+with open(fasta_file, "r") as file:
+    for record in SeqIO.parse(file, "fasta"):
+        fasta_dict[record.id] = record
+f_str = str(list(fasta_dict.values())[0].seq)
+
+# Open the input sam_file
+samfile = pysam.AlignmentFile(sam_file, "rb")
+
+
+
+# Initiate counters for reads and mutations
+read_passed_cnt, read_mut_cnt, proline_mut_cnt, arginine_mut_cnt, alanine_mut_cnt, aspartic_acid_mut_cnt, leucine_mut_cnt, phenylalanine_mut_cnt, serine_mut_cnt, other_mut_cnt = 0, [0, 0, 0, 0, 0, 0, 0], 0, 0, 0, 0, 0, 0, 0
+read_count = np.array([0]*len(f_str))
+
+
+# Arrays to store mutations counts for specific amino acids
+aa_proline_only = np.array([0]*AA_length)
+aa_arginine_only = np.array([0]*AA_length)
+aa_alanine_only = np.array([0]*AA_length)
+aa_aspartic_acid_only = np.array([0]*AA_length)
+aa_leucine_only = np.array([0]*AA_length)
+aa_phenylalanine_only = np.array([0]*AA_length)
+aa_serine_only = np.array([0]*AA_length)
+aa_other_muts = np.array([0]*AA_length)
+
+idx = 0
+
+# Initiate lists and dictionaries
+mut_list = [dict((AA, 0) for AA in ['A', 'P', 'R', 'D', 'L', 'F', 'S', 'Other']) for x in range(AA_length)]
+sam_writers = {}
+mut_quality_proline = []
+mut_quality_arginine = []
+mut_quality_alanine = []
+mut_quality_aspartic_acid = []
+mut_quality_leucine = []
+mut_quality_phenylalanine = []
+mut_quality_serine = []
+mut_quality_other = []
+mut_quality_non_single = []
+tmp_muts = []
+
+# Initialize dictionaries to store mutation qualities
+mut_qualities = {
+    'single_proline': [],          # Single mutations to proline
+    'single_arginine': [],         # Single mutations to arginine
+    'single_alanine': [],          # Single mutations to alanine
+    'single_aspartic_acid': [],    # Single mutations to aspartic acid
+    'single_leucine': [],          # Single mutations to leucine
+    'single_phenylalanine': [],    # Single mutations to phenylalanine
+    'single_serine': [],           # Single mutations to serine
+    'single_other': [],            # Single mutations to other than the above
+    'non_single': []               # Mutations but not single
+}
+
+
+
+# If the --split_sam option is enabled, this creates separate files for different types of reads
+if args.split_sam:
+    if not os.path.exists(sam_output):
+        os.makedirs(sam_output)
+    sam_writers = {
+        'H': pysam.AlignmentFile(f"{sam_output}/H.bam", "wb", template=samfile),
+        'S': pysam.AlignmentFile(f"{sam_output}/S.bam", "wb", template=samfile),
+        'indel': pysam.AlignmentFile(f"{sam_output}/indel.bam", "wb", template=samfile),
+        'no_mut': pysam.AlignmentFile(f"{sam_output}/no_mut.bam", "wb", template=samfile),
+    }
+
+
+
+
+
+# This function is used to write reads to the appropriate splitted .bam files in the sam_output folder
+def write_sams(key, read):
+    if not args.split_sam: return
+    if key not in sam_writers.keys():
+        sam_writers[key] = pysam.AlignmentFile(f"{sam_output}/{key}.bam", "wb", template=samfile)
+    sam_writers[key].write(read)
+
+# This function is a generator that yields successive n-sized chunks from a given list for processing
+def chunks(lst, n):
+    """Yield successive n-sized chunks from lst."""
+    for i in range(0, len(lst), n):
+        yield lst[i:i + n]
+
+# The following part processes the reads from the input .sam file, filters and analyzes them
+# Skipping all reads that are not perfectly mapped!
+# TODO fix clippings (currently only perfect reads are used)
+
+
+# The script iterates through each read in the SAM file (enumerate) and skips reads that are not perfectly mapped
+# that is, which have more than one block or flagged reads, which are written to the 'indel' split sam file
+# H stands for hard clipping, and S stands for soft clipping, these reads are also not included in analysis
+for idx, read in enumerate(samfile.fetch()):
+    if len(read.get_blocks()) != 1 or read.flag:
+        write_sams('indel', read)
+        continue
+    if 'H' in read.cigarstring:
+        write_sams('H', read)
+        continue
+    if 'S' in read.cigarstring:
+        write_sams('S', read)
+        continue
+    forward_str = read.get_forward_sequence()
+    start, end = read.reference_start, read.reference_end
+    # Ignore the part of the read that is not within the ORF region of interest.
+    if start < AA_start:
+        forward_str = forward_str[AA_start-start:]
+        start = AA_start
+    if end > AA_end:
+        forward_str = forward_str[:AA_end-end]
+        end = AA_end
+    if end-start != len(forward_str):
+        print(f"Significant error found within a read. It can either be that the entered end and start are mixed, or an"
+              f"incorrect read. Program will continue to run but check this: \n\n {read}")
+        continue
+    # Increment the read counts for reads that passed the processing criteria and the count of reads per region of interest
+    read_passed_cnt += 1
+    read_count[start:end] += 1
+    # Calculate the codon start and end positions in the reads
+    codon_start_offset = ((AA_start-start) % 3)
+    read_codon_start = codon_start_offset + start
+    codon_end_offset = ((end - read_codon_start) % 3)
+    read_codon_end = end - codon_end_offset
+    # Make sure the read codon is aligned with the template codon and if there are any mutations or not
+    if ((read_codon_start-AA_start)/3).is_integer():
+        read_first_aa = int((read_codon_start-AA_start)/3)
+    else:
+        print(f"Warning bug in code, codon does not match read idx: {idx}. exiting")
+        exit()
+    if f_str[read_codon_start:read_codon_end] == forward_str[codon_start_offset:len(forward_str)-codon_end_offset]:
+        read_mut_cnt[0] += 1
+        write_sams('no_mut', read)
+        continue
+
+    # The next part processes amino acid mutations within the reads
+
+    # Calculating Phred quality scores within the relevant region
+    phred_quality = [ord(x)-33 for x in read.qual][codon_start_offset:len(forward_str)-codon_end_offset]
+
+    # Extracting nucleotide sequences of the reference and the read within relevant region
+    f_nucl = f_str[read_codon_start:read_codon_end]
+    read_nucl = forward_str[codon_start_offset:len(forward_str)-codon_end_offset]
+
+    # Translate nucleotide sequences into amino acids
+    f_aa = Seq(f_nucl).translate()
+    read_aa = Seq(read_nucl).translate()
+
+    # Identification of amino acid differences (by: if x != y) between read and template
+    aa_diff = [(pos, pos+read_first_aa, x, y, q) for pos, (x, y, q) in enumerate(zip(f_aa, read_aa, chunks(phred_quality, 3))) if x != y]
+    while len(aa_diff) >= len(read_mut_cnt): # Expand array size to be able to count number of mutations
+        read_mut_cnt.append(0)
+    read_mut_cnt[len(aa_diff)] += 1 # count number of mutations in read
+    write_sams(len(aa_diff), read) # write read to the appropriate file of --split_sam base on number of mutations
+    mut_found = {'A': False, 'P': False, 'R': False, 'D': False, 'L': False, 'F': False, 'S': False, 'Other': False}
+
+for mut in aa_diff:  # Iterate over mutations for mutation quality scores and report either max, min, or average
+    if args.mut_quality:
+        if args.mut_quality_max:
+            mut_quality = max(mut[4])
+        elif args.mut_quality_avg:
+            mut_quality = sum(mut[4])/3
+        else:
+            mut_quality = min(mut[4])
+ 
+        try:
+            mut_list[mut[1]][mut[3]] += 1 # increment the count of a specific mutation (1;position, 3;amino acid mutation)
+        except KeyError:
+            print(mut)
+            print("error was found in above mutation. Contact support.")
+            exit()
+
+        # Check for mutations to the specific amino acids
+    if mut[3] == 'A':  # Alanine mutation
+        alanine_mut_cnt += 1
+        mut_quality_alanine.append(mut_quality)
+        mut_found['A'] = True
+        if len(aa_diff) == 1:  # Single mutation to alanine
+            mut_qualities['single_alanine'].append(mut_quality)
+            aa_alanine_only[mut[1]] += 1
+        else:  # Alanine with other mutations
+            non_single_alanine.append(mut_quality)
+    elif mut[3] == 'P':  # Proline mutation
+        proline_mut_cnt += 1
+        mut_quality_proline.append(mut_quality)
+        mut_found['P'] = True
+        if len(aa_diff) == 1:
+            mut_qualities['single_proline'].append(mut_quality)
+            aa_proline_only[mut[1]] += 1
+        else:
+            non_single_proline.append(mut_quality)
+    elif mut[3] == 'R':  # Arginine mutation
+        arginine_mut_cnt += 1
+        mut_quality_arginine.append(mut_quality)
+        mut_found['R'] = True
+        if len(aa_diff) == 1:
+            mut_qualities['single_arginine'].append(mut_quality)
+            aa_arginine_only[mut[1]] += 1
+        else:
+            non_single_arginine.append(mut_quality)
+    elif mut[3] == 'D':  # Aspartic acid mutation
+        aspartic_acid_mut_cnt += 1
+        mut_quality_aspartic_acid.append(mut_quality)
+        mut_found['D'] = True
+        if len(aa_diff) == 1:
+            mut_qualities['single_aspartic_acid'].append(mut_quality)
+            aa_aspartic_acid_only[mut[1]] += 1
+        else:
+            non_single_aspartic_acid.append(mut_quality)
+    elif mut[3] == 'L':  # Leucine mutation
+        leucine_mut_cnt += 1
+        mut_quality_leucine.append(mut_quality)
+        mut_found['L'] = True
+        if len(aa_diff) == 1:
+            mut_qualities['single_leucine'].append(mut_quality)
+            aa_leucine_only[mut[1]] += 1
+        else:
+            non_single_leucine.append(mut_quality)
+    elif mut[3] == 'F':  # Phenylalanine mutation
+        phenylalanine_mut_cnt += 1
+        mut_quality_phenylalanine.append(mut_quality)
+        mut_found['F'] = True
+        if len(aa_diff) == 1:
+            mut_qualities['single_phenylalanine'].append(mut_quality)
+            aa_phenylalanine_only[mut[1]] += 1
+        else:
+            non_single_phenylalanine.append(mut_quality)
+    elif mut[3] == 'S':  # Serine mutation
+        serine_mut_cnt += 1
+        mut_quality_serine.append(mut_quality)
+        mut_found['S'] = True
+        if len(aa_diff) == 1:
+            mut_qualities['single_serine'].append(mut_quality)
+            aa_serine_only[mut[1]] += 1
+        else:
+            non_single_serine.append(mut_quality)
+    else:  # Mutations other than the specified amino acids
+        other_mut_cnt += 1
+        aa_other_muts[mut[1]] += 1
+        mut_quality_other.append(mut_quality)
+        if len(aa_diff) == 1:
+            mut_qualities['single_other'].append(mut_quality)
+        else:
+            non_single_other.append(mut_quality)
+
+
+	# If multiple mutations were found
+if non_single_alanine:
+    mut_qualities['non_single_alanine'].extend(non_single_alanine)
+if non_single_proline:
+    mut_qualities['non_single_proline'].extend(non_single_proline)
+if non_single_arginine:
+    mut_qualities['non_single_arginine'].extend(non_single_arginine)
+if non_single_aspartic_acid:
+    mut_qualities['non_single_aspartic_acid'].extend(non_single_aspartic_acid)
+if non_single_leucine:
+    mut_qualities['non_single_leucine'].extend(non_single_leucine)
+if non_single_phenylalanine:
+    mut_qualities['non_single_phenylalanine'].extend(non_single_phenylalanine)
+if non_single_serine:
+    mut_qualities['non_single_serine'].extend(non_single_serine)
+if non_single_other:
+    mut_qualities['non_single_other'].extend(non_single_other)
+
+# Print summary to the terminal
+read_cnt = idx + 1
+
+# Summary for Alanine
+print(f"Alanine and A->G mutations {alanine_mut_cnt} other mutations {alt_mut_cnt}\n"
+      f"Reads with only a single A or A->G mutation: {sum(aa_alanine_only)} {(sum(aa_alanine_only) / read_passed_cnt) * 100:0.1f}% of passed reads")
+
+# Summary for Proline
+print(f"Proline mutations: {proline_mut_cnt}\n"
+      f"Reads with only a single P mutation: {sum(aa_proline_only)} {(sum(aa_proline_only) / read_passed_cnt) * 100:0.1f}% of passed reads")
+
+# Summary for Arginine
+print(f"Arginine mutations: {arginine_mut_cnt}\n"
+      f"Reads with only a single R mutation: {sum(aa_arginine_only)} {(sum(aa_arginine_only) / read_passed_cnt) * 100:0.1f}% of passed reads")
+
+# Summary for Aspartic Acid
+print(f"Aspartic acid mutations: {aspartic_acid_mut_cnt}\n"
+      f"Reads with only a single D mutation: {sum(aa_aspartic_acid_only)} {(sum(aa_aspartic_acid_only) / read_passed_cnt) * 100:0.1f}% of passed reads")
+
+# Summary for Leucine
+print(f"Leucine mutations: {leucine_mut_cnt}\n"
+      f"Reads with only a single L mutation: {sum(aa_leucine_only)} {(sum(aa_leucine_only) / read_passed_cnt) * 100:0.1f}% of passed reads")
+
+# Summary for Phenylalanine
+print(f"Phenylalanine mutations: {phenylalanine_mut_cnt}\n"
+      f"Reads with only a single F mutation: {sum(aa_phenylalanine_only)} {(sum(aa_phenylalanine_only) / read_passed_cnt) * 100:0.1f}% of passed reads")
+
+# Summary for Serine
+print(f"Serine mutations: {serine_mut_cnt}\n"
+      f"Reads with only a single S mutation: {sum(aa_serine_only)} {(sum(aa_serine_only) / read_passed_cnt) * 100:0.1f}% of passed reads")
+
+# Summary for Other Mutations
+print(f"Other mutations: {other_mut_cnt}\n"
+      f"Reads with only a single other mutation: {sum(aa_other_muts)} {(sum(aa_other_muts) / read_passed_cnt) * 100:0.1f}% of passed reads")
+
+# General Summary
+print(f"Total reads {read_cnt} used reads: {read_passed_cnt} {(read_passed_cnt / read_cnt) * 100:0.1f}% not used: "
+      f"{read_cnt - read_passed_cnt} {((read_cnt - read_passed_cnt) / read_cnt) * 100:0.1f}% ")
+
+
+# Calculate average nucleotide coverage per amino acid position
+aa_coverage = []
+for codon_start in range(AA_start, AA_end, 3):
+    aa_coverage.append(int(sum(read_count[codon_start:codon_start+3])/3))
+
+# Converting data to pandas dataframe
+df = pd.DataFrame(mut_list[0], index=[0])
+
+# Concatenate all mutations into the dataframe
+for muts in mut_list[1:]:
+    df = pd.concat([df, pd.DataFrame([muts], columns=df.columns)], ignore_index=True)
+
+# Insert various columns into the dataframe
+df.insert(0, 'aa_pos', list(range(1, AA_length + 1)), True)
+df.insert(1, 'amino_acid', list(Seq(f_str[AA_start:AA_end + 2]).translate()), True)
+df.insert(2, 'coverage', aa_coverage, True)
+
+# Insert columns for single mutations for each amino acid
+df.insert(3, 'single_alanine', aa_alanine_only, True)
+df.insert(4, 'single_proline', aa_proline_only, True)
+df.insert(5, 'single_arginine', aa_arginine_only, True)
+df.insert(6, 'single_aspartic_acid', aa_aspartic_acid_only, True)
+df.insert(7, 'single_leucine', aa_leucine_only, True)
+df.insert(8, 'single_phenylalanine', aa_phenylalanine_only, True)
+df.insert(9, 'single_serine', aa_serine_only, True)
+df.insert(10, 'single_other', aa_other_muts, True)
+
+# Writing dataframe to excel file
+writer = pd.ExcelWriter(output+'.xlsx', engine='xlsxwriter')
+workbook = writer.book
+df.to_excel(writer, sheet_name="mutations")
+mutations_sheet = writer.sheets["mutations"]
+cell_format = workbook.add_format({'bold': False, 'border': False})
+cell_format.set_font_size(11)
+cell_format.set_font_name('Times New Roman')
+mutations_sheet.set_column(0, 100, 5, cell_format=cell_format)
+
+# Write read mutation count
+num_mut_df = pd.DataFrame({'#mutations': list(range(len(read_mut_cnt))), 'occurrences': read_mut_cnt})
+num_mut_df.to_excel(writer, sheet_name="muts_per_read", index=False)
+
+
+
+
+
+# Write mutation quality
+num_mut_df = pd.DataFrame({
+    'expected (Alanine)': pd.Series(mut_quality_alanine),
+    'expected (Proline)': pd.Series(mut_quality_proline),
+    'expected (Arginine)': pd.Series(mut_quality_arginine),
+    'expected (Aspartic Acid)': pd.Series(mut_quality_aspartic_acid),
+    'expected (Leucine)': pd.Series(mut_quality_leucine),
+    'expected (Phenylalanine)': pd.Series(mut_quality_phenylalanine),
+    'expected (Serine)': pd.Series(mut_quality_serine),
+    'other': pd.Series(mut_quality_other),
+    
+    # For single mutations
+    'Single alanine': pd.Series(mut_qualities['singl_alanine']),
+    'Single proline': pd.Series(mut_qualities['singl_proline']),
+    'Single arginine': pd.Series(mut_qualities['singl_arginine']),
+    'Single aspartic acid': pd.Series(mut_qualities['singl_aspartic_acid']),
+    'Single leucine': pd.Series(mut_qualities['singl_leucine']),
+    'Single phenylalanine': pd.Series(mut_qualities['singl_phenylalanine']),
+    'Single serine': pd.Series(mut_qualities['singl_serine']),
+    
+    })
+
+# Add comparison columns
+# Sum of expected single mutations (alanine, proline, arginine, etc.)
+num_mut_df['Expected Single Mutations'] = (
+    num_mut_df['Single alanine'] + num_mut_df['Single proline'] +
+    num_mut_df['Single arginine'] + num_mut_df['Single aspartic acid'] +
+    num_mut_df['Single leucine'] + num_mut_df['Single phenylalanine'] +
+    num_mut_df['Single serine']
+)
+
+# Calculate non-expected single mutations (other mutations not in the specified set)
+num_mut_df['Non-Expected Single Mutations'] = num_mut_df['other'] - num_mut_df['Expected Single Mutations']
+
+# Optional: Ratio or difference between expected and non-expected single mutations
+num_mut_df['Expected vs Non-Expected Ratio'] = num_mut_df['Expected Single Mutations'] / (num_mut_df['Non-Expected Single Mutations'] + 1e-6)  # Add small number to avoid division by zero
+num_mut_df['Expected vs Non-Expected Difference'] = num_mut_df['Expected Single Mutations'] - num_mut_df['Non-Expected Single Mutations']
+
+# Save to Excel
+num_mut_df.to_excel(writer, sheet_name="mutation_qualities", index=False)
+writer._save()
+
+# Output file locations
+print(f"\nsamfile location: {sam_output}/")
+print(f"xlsx output file: {output}.xlsx")
+
+# Close sam writers
+for s_writer in sam_writers.values():
+    s_writer.close()
+
+
+
+import matplotlib.pyplot as plt
+
+# Plotting all mutations
+fig, ax = plt.subplots(figsize=(10, 6))
+for aa in AA_list:
+    ax.plot(df['aa_pos'], df[aa], label=f'Mutation to {aa}')
+
+ax.set_xlabel('Amino Acid Position')
+ax.set_ylabel('Number of Mutations')
+ax.set_title('Amino Acid Mutations per Position')
+ax.legend(loc='upper right', bbox_to_anchor=(1.15, 1))
+plt.tight_layout()
+
+# Save the plot
+output_png = f'{output}_all_mutations.png'
+plt.savefig(output_png)
+plt.show()
+print(f"Plot saved to: {output_png}")
+
+# Plotting expected mutations only
+# Define expected amino acids
+expected_aa_list = ['Alanine', 'Proline', 'Arginine', 'Aspartic Acid', 'Leucine', 'Phenylalanine', 'Serine']
+expected_df = df[['aa_pos'] + [f'Single {aa.lower()}' for aa in expected_aa_list]]
+
+fig, ax = plt.subplots(figsize=(10, 6))
+for aa in expected_aa_list:
+    ax.plot(expected_df['aa_pos'], expected_df[f'Single {aa.lower()}'], label=f'Expected Mutation to {aa}')
+
+ax.set_xlabel('Amino Acid Position')
+ax.set_ylabel('Number of Expected Mutations')
+ax.set_title('Expected Amino Acid Mutations per Position')
+ax.legend(loc='upper right', bbox_to_anchor=(1.15, 1))
+plt.tight_layout()
+
+# Save the plot
+output_png = f'{output}_expected_mutations.png'
+plt.savefig(output_png)
+plt.show()
+print(f"Plot saved to: {output_png}")
+
+# Plotting expected vs unexpected mutations
+# Create columns for expected and unexpected mutations
+df['Expected'] = df[[f'Single {aa.lower()}' for aa in expected_aa_list]].sum(axis=1)
+df['Unexpected'] = df['other']  # Assuming 'other' column contains unexpected mutations
+
+fig, ax = plt.subplots(figsize=(10, 6))
+ax.plot(df['aa_pos'], df['Expected'], label='Expected Mutations', color='blue')
+ax.plot(df['aa_pos'], df['Unexpected'], label='Unexpected Mutations', color='red')
+
+ax.set_xlabel('Amino Acid Position')
+ax.set_ylabel('Number of Mutations')
+ax.set_title('Expected vs Unexpected Amino Acid Mutations per Position')
+ax.legend(loc='upper right', bbox_to_anchor=(1.15, 1))
+plt.tight_layout()
+
+# Save the plot
+output_png = f'{output}_expected_vs_unexpected_mutations.png'
+plt.savefig(output_png)
+plt.show()
+print(f"Plot saved to: {output_png}")
