@@ -1,0 +1,131 @@
+import freesasa
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+# -----------------------------
+# 1. Load PDB
+# -----------------------------
+pdb_file = "1WKT.pdb"   # ensure file is here
+
+structure = freesasa.Structure(pdb_file)
+result = freesasa.calc(structure)
+areas = result.residueAreas()
+
+# -----------------------------
+# 2. Extract SASA
+# -----------------------------
+data = []
+
+for chain in areas:
+    for res in areas[chain]:
+        resname = str(areas[chain][res].residueType)
+        sasa = areas[chain][res].total
+
+        data.append([chain, res, resname, sasa])
+
+df = pd.DataFrame(data, columns=["chain", "residue", "resname", "sasa"])
+
+# -----------------------------
+# 3. DEBUG: check residue names
+# -----------------------------
+print("\nUnique residue names from FreeSASA:")
+print(df["resname"].unique())
+
+# -----------------------------
+# 4. Clean residue names safely
+# -----------------------------
+df["resname"] = (
+    df["resname"]
+    .astype(str)
+    .str.upper()
+    .str.strip()
+)
+
+# keep only standard AA 3-letter → 1-letter conversion map step
+three_to_one = {
+"ALA":"A","ARG":"R","ASN":"N","ASP":"D","CYS":"C",
+"GLN":"Q","GLU":"E","GLY":"G","HIS":"H","ILE":"I",
+"LEU":"L","LYS":"K","MET":"M","PHE":"F","PRO":"P",
+"SER":"S","THR":"T","TRP":"W","TYR":"Y","VAL":"V"
+}
+
+df["aa"] = df["resname"].map(three_to_one)
+
+# -----------------------------
+# 5. Drop unknown residues (ligands etc.)
+# -----------------------------
+df = df.dropna(subset=["aa"])
+
+# -----------------------------
+# 6. Max SASA values
+# -----------------------------
+max_sasa = {
+"A":129,"R":274,"N":195,"D":193,"C":167,
+"Q":225,"E":223,"G":104,"H":224,"I":197,
+"L":201,"K":236,"M":224,"F":240,"P":159,
+"S":155,"T":172,"W":285,"Y":263,"V":174
+}
+
+# -----------------------------
+# 7. Compute rSASA safely
+# -----------------------------
+df["rSASA"] = df.apply(
+    lambda x: x["sasa"] / max_sasa.get(x["aa"], None)
+    if x["aa"] in max_sasa else None,
+    axis=1
+)
+
+df = df.dropna(subset=["rSASA"])
+df["rSASA"] = df["rSASA"].clip(0, 1)
+
+# -----------------------------
+# 8. FINAL DEBUG CHECK
+# -----------------------------
+print("\nFinal dataset size:", len(df))
+print(df[["residue","aa","sasa","rSASA"]].head())
+
+# -----------------------------
+# 9. SAVE TABLES
+# -----------------------------
+df[["chain","residue","aa","sasa"]].to_csv("1wkt_SASA_table.csv", index=False)
+df[["chain","residue","aa","rSASA"]].to_csv("1wkt_rSASA_table.csv", index=False)
+
+print("\nSaved:")
+print(" - 1wkt_SASA_table.csv")
+print(" - 1wkt_rSASA_table.csv")
+
+# -----------------------------
+# 10. HEATMAP (rSASA)
+# -----------------------------
+plt.figure(figsize=(12, 4))
+
+sns.heatmap(
+    df[["rSASA"]].T,
+    cmap="viridis",
+    cbar_kws={"label": "Relative SASA (rSASA)"}
+)
+
+plt.yticks([])
+plt.xticks([])
+plt.title("1WKT Residue Solvent Accessibility (rSASA)")
+plt.tight_layout()
+
+plt.savefig("1wkt_rSASA_heatmap.png", dpi=300)
+plt.show()
+
+# -----------------------------
+# 11. BAR PLOT (rSASA)
+# -----------------------------
+plt.figure(figsize=(12, 4))
+
+plt.bar(df["residue"], df["rSASA"])
+
+plt.xlabel("Residue index")
+plt.ylabel("Relative SASA (rSASA)")
+plt.title("Per-residue solvent accessibility")
+
+plt.tight_layout()
+
+plt.savefig("1wkt_rSASA_barplot.png", dpi=300)
+plt.show()
